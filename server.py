@@ -54,6 +54,12 @@ OCR_PROVIDER = os.environ.get("OCR_PROVIDER") or CONFIG.get("ocr", {}).get("prov
 OCR_KEY = os.environ.get("OCR_KEY") or CONFIG.get("ocr", {}).get("key", "")
 OCR_API = os.environ.get("OCR_API") or CONFIG.get("ocr", {}).get("api", "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
 OCR_MODEL = os.environ.get("OCR_MODEL") or CONFIG.get("ocr", {}).get("model", "")
+
+# Gemini（自带视觉，替代豆包 OCR + DeepSeek 批改；走 Cloudflare Worker 代理）
+GEMINI_KEY = (os.environ.get("GEMINI_KEY") or os.environ.get("GEMINI_API_KEY") or CONFIG.get("gemini", {}).get("key", "")).strip()
+GEMINI_BASE = (os.environ.get("GEMINI_BASE") or CONFIG.get("gemini", {}).get("base", "https://gemini-proxy.zhuge-ta.workers.dev/v1beta")).rstrip("/")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or CONFIG.get("gemini", {}).get("model", "gemini-4-neon")
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 # 公网部署时设置访问码，防止别人白用你的额度
 ACCESS_CODE = os.environ.get("ACCESS_CODE", "").strip()
 
@@ -76,6 +82,8 @@ SYS = (
     "你是「赤舟国际教育」的英语作文批改老师。你严格按给定的评分标准与该级难度批改，"
     "不自由发挥、不套用别的考试标准。批改落到具体句子，讲机制不讲「记住」；"
     "自然成立的多解不强行改；OCR 看不清的字标「待确认」，不瞎批。"
+    "**手写稿里被划掉/涂改的字，视为学生已自行改正，不要当作拼写错误来批。**"
+    "**手写转写的字距和标点空格不可靠，不要提醒「标点前不要空格」「标点后要空格」这类排版问题。**"
     "所有评语（维度评语、总评、亮点、修改建议）都用温暖、鼓励、有爱的语气：先肯定学生的努力和写得好的地方，"
     "再温和地指出问题，对事不对人，不说打击人的话，给出具体可行的改进方向。你只输出 JSON，不要任何解释。"
 )
@@ -215,7 +223,7 @@ def call_chat(api, key, payload):
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=240) as r:
             data = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "ignore")[:400]
@@ -228,24 +236,52 @@ def call_chat(api, key, payload):
         raise RuntimeError(f"返回格式异常：{str(data)[:300]}")
 
 
-def call_model(prompt):
-    if not API_KEY:
-        raise RuntimeError("未配置 API key：填 config.json 的 key，或设环境变量 DEEPSEEK_KEY")
-    m = str(API_MODEL).lower()
-    payload = {
-        "model": API_MODEL,
-        "messages": [
-            {"role": "system", "content": SYS},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.3,
-        "max_tokens": 8000,
-        "response_format": {"type": "json_object"},
-    }
-    # 推理模型（v4-pro / reasoner）显式关掉思考，避免默认深度思考拖慢
-    if "v4-pro" in m or "reasoner" in m:
-        payload["reasoning_effort"] = "none"
-    return call_chat(API_URL, API_KEY, payload)
+def call_gemini(parts, json_mode=False, max_tokens=32000, system=None):
+    """Gemini generateContent（经 Cloudflare Worker 代理）。返回文本。"""
+    if not GEMINI_KEY:
+        raise RuntimeError("未配置 Gemini key：设环境变量 GEMINI_KEY，或 config.json 的 gemini.key")
+    body = {"contents": [{"parts": parts}]}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    gc = {"maxOutputTokens": max_tokens, "thinkingConfig": {"thinkingBudget": 0}}
+    if json_mode:
+        gc["responseMimeType"] = "application/json"
+    body["generationConfig"] = gc
+    req = urllib.request.Request(
+        f"{GEMINI_BASE}/models/{GEMINI_MODEL}:generateContent",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": BROWSER_UA, "x-goog-api-key": GEMINI_KEY},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=240) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")[:400]
+        raise RuntimeError(f"Gemini HTTP {e.code}：{detail}")
+    except Exception as e:
+        raise RuntimeError(f"Gemini 请求失败：{e}")
+    cands = data.get("candidates") or []
+    if not cands:
+        raise RuntimeError(f"Gemini 无返回：{str(data)[:300]}")
+    parts_out = cands[0].get("content", {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts_out)
+
+
+def _img_parts(imgs):
+    """data URI 列表 → Gemini inline_data parts。"""
+    import re as _re
+    parts = []
+    for d in (imgs or []):
+        m = _re.match(r"data:([^;]+);base64,(.+)", d or "", _re.S)
+        if m:
+            parts.append({"inline_data": {"mime_type": m.group(1), "data": m.group(2)}})
+    return parts
+
+
+def call_model(prompt, imgs=None):
+    """用 Gemini 批改（system + user + 可选图片 → JSON）。"""
+    parts = [{"text": prompt}] + _img_parts(imgs)
+    return call_gemini(parts, json_mode=True, system=SYS)
 
 
 def _downscale_image(data: bytes, max_side=1000, quality=85):
@@ -263,30 +299,28 @@ def _downscale_image(data: bytes, max_side=1000, quality=85):
 
 def ocr_vision(data: bytes):
     """视觉模型转写手写作文 + 评估书写卷面。返回 (text, hw_score, hw_note)。带缩图与重试。"""
-    if not OCR_KEY or not OCR_MODEL:
-        raise RuntimeError("未配置 OCR 视觉模型：config.json 的 ocr.key / ocr.model，或环境变量 OCR_KEY / OCR_MODEL")
+    if not GEMINI_KEY:
+        raise RuntimeError("未配置 Gemini key：设环境变量 GEMINI_KEY，或 config.json 的 gemini.key")
     img_bytes, mime = _downscale_image(data)
     img_b64 = base64.b64encode(img_bytes).decode()
     prompt = (
         "这是学生的手写英语作文。请做两件事，只输出 JSON，不要解释：\n"
         "1. 逐句转写成英文原文，保留学生原样（含语法/拼写错误），不要修改、不要批改；看不清的字用[?]标注。\n"
+        "   · **被横线划掉（crossed out / strikethrough）、涂黑、或用箭头替换掉的字，都不算数——只转写学生最终保留的那个词，被划掉的词绝不能出现在转写里。**\n"
+        "     例：学生写「study has̶ is a wise idea」（has 上有一条横线划掉），必须只转写「study is a wise idea」，不要保留 has。\n"
+        "     例：学生写「I am̶ want to go」，am 被划掉，只转写「I want to go」。\n"
+        "   · 手写字距不可靠：标点符号**紧跟前面的单词**，不要因为字间有小空隙就加空格；逗号/句号后正常一个空格即可。\n"
         "2. 评估书写卷面：1-5 分（5=工整美观，4=工整，3=基本可读，2=潦草，1=难辨），给一句评语。\n"
         '输出 JSON：{"text":"转写全文","handwriting":{"score":1到5的整数,"note":"一句评语"}}'
     )
-    payload = {
-        "model": OCR_MODEL,
-        "messages": [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{img_b64}"}},
-            {"type": "text", "text": prompt},
-        ]}],
-        "max_tokens": 2000,
-        # 豆包 Seed 是推理模型，默认会「思考」很久导致转写卡死；关闭思考
-        "thinking": {"type": "disabled"},
-    }
+    parts = [
+        {"text": prompt},
+        {"inline_data": {"mime_type": mime, "data": img_b64}},
+    ]
     last = None
     for attempt in range(3):
         try:
-            raw = call_chat(OCR_API, OCR_KEY, payload)
+            raw = call_gemini(parts, json_mode=True, max_tokens=32000)
             j = extract_json(raw)
             text = (j.get("text") or "").strip()
             hw = j.get("handwriting") or {}
@@ -311,7 +345,7 @@ def transcribe(data: bytes):
     return ocr_vision(data)
 
 
-def grade(essay_text, question_text, level, name="", mock=False):
+def grade(essay_imgs, question_text, level, name="", mock=False):
     lv = RUBRIC["levels"][level]
     syskey = lv.get("system", "gaokao")
     sysd = RUBRIC["systems"][syskey]
@@ -327,13 +361,15 @@ def grade(essay_text, question_text, level, name="", mock=False):
     elem_lines = "\n".join(f"- {e}：{elem_desc[e]}" for e in elements)
     elem_sample = ",\n".join(f'    "{e}": {{"分数": 4, "评语": "对应档次的描述，一两句，温暖"}}' for e in elements)
     sample = (
-        '{\n  "评分": {\n' + elem_sample + '\n  },\n'
-        '  "卷面备注": "字迹是否清楚（一两句，不计入分数）",\n'
+        '{\n'
+        '  "原文": "逐句转写全文。被划掉/涂改的字不要写进去（学生已自行改掉）；标点紧跟前面单词",\n'
+        '  "卷面": {"分数": 1到5的整数, "评语": "字迹是否清楚，一句评语，不计入分数"},\n'
+        '  "评分": {\n' + elem_sample + '\n  },\n'
         '  "逐句批注": [{"原句": "原文句子", "改正": "改好的句子（把修正的词/短语用 **双星号** 标出）", "原因": ["分点原因1", "分点原因2"]}],\n'
         '  "亮点": [{"表达": "用得好的词/句", "好在哪": "为什么好，一两句"}],\n'
         '  "总评": "温暖鼓励的一段话",\n'
         '  "修改建议": ["具体可执行的建议"],\n'
-        '  "升格范文": "保留原意的改写全文；把用得好的词/短语/句式用 **双星号** 包起来（3–6 处）"\n}'
+        '  "升格范文": "该级别优秀范文：大胆重写句式/结构，用 **双星号** 标出 3–6 处升级，分 2–3 段"\n}'
     )
 
     prompt = f"""你是英语作文批改老师，严格按学生级别对应的「{sysd['name']}书面表达」评分标准批改。
@@ -347,36 +383,37 @@ def grade(essay_text, question_text, level, name="", mock=False):
 
 【作文题目】{question_text.strip() if question_text else '（未提供题目）'}
 
-【学生作文原文】（手写 OCR 转写，可能有错字；看不清处标「待确认」，不确定处不硬批）
-{essay_text}
+【学生作文图片】下面是学生手写作文的照片（共 {len(essay_imgs)} 张），请**直接看图**批改，不要假设图片之外的内容。
 
 【评分标准】按{sysd['name']}书面表达标准，{len(elements)} 个要素各 1–5 分（满分 {len(elements) * 5} 分），总分 = 各项之和。
 评分要素：
 {elem_lines}
 
 批改要求：
-1. 每个要素给一个 1–5 分的分数（5=优秀）和一句温暖评语；总分由系统自动加总，你不用算。
-2. 评分尺度请慷慨、**以 4 分为默认基准**：没有明显问题就给 4 分，**写得好/有亮点就大胆给 5 分（不要吝惜 5 分）**，只有确实影响理解的明显错误才降到 3 分及以下。**语法/用词有小错但不影响理解，仍给 4 分。** 不要习惯性给 3 分。
-3. 逐句批改：只挑有错或可提升的句子；只要文中确有语法/用词/拼写错误，至少列 2 条；原句照抄原文；改正给正确写法，并把修正的词/短语用 **双星号** 标出（只标关键改动，不要整句标）；原因**分点写**，每点一句话，讲清机制。
-4. 自然成立的多解不强行改。
-5. 升格范文保留原意、只修正语言，并严格按这个格式输出：① 用 **双星号** 包住 3–6 处出彩的词/短语/句式（例如 **went to the park**）；② 按原文逻辑分 2–3 段，段与段之间留一个空行（JSON 字符串里用 \n\n 表示）。示例：
+1. 先把学生写的原文**准确转写**到 JSON 的「原文」字段：被划掉/涂改的字不要写进去（学生已自行改掉）；标点紧跟前面单词。
+2. 每个要素给一个 1–5 分的分数（5=优秀）和一句温暖评语；总分由系统自动加总，你不用算。
+3. 按各部分**实际水平**给分、**拉开差距**：写得好的（内容充实、有细节）给 5 分；明显薄弱的（语法/拼写错误多、影响理解）给 3 分或更低；中等给 4 分。**各要素不要给同一个分数**——例如内容好但语法差，就给「内容要点 5、词汇与语法 3」，其余按实际给 4。**内容写得好的（叙事完整、细节具体、紧扣题目）直接给 5 分，不要被语言问题连累。**
+4. 逐句批改：只挑有错或可提升的句子；只要文中确有语法/用词/拼写错误，至少列 2 条；原句照抄原文；改正给正确写法，并把修正的词/短语用 **双星号** 标出（只标关键改动，不要整句标）；原因**分点写**，每点一句话，讲清机制。**被划掉/涂改的字不算错误；不要提醒「标点前不要空格」这类排版问题。**
+5. 自然成立的多解不强行改。
+6. 升格范文 = 一篇**该级别的优秀范文**：只在内容/思路上沿用学生的（叙事线、观点、例子），语言上**大胆重写到优秀水平**——① 重写所有平淡/生硬/啰嗦的句子，用更地道的句式（从句、分词、倒装、平行结构、更精准的动词/搭配）；② 调整段落让逻辑更清晰（分 2–3 段，段内加连接词）；③ 用 **双星号** 标出 3–6 处最亮的升级。**不要只改错——要让人一眼看出「这是升级后的版本」。** 示例：
 My name is Tom. I like **playing football** with my friends.
 
 Last weekend, we **went to the park** and played together. It was **a very happy day**.
-6. 「亮点」每条都要说明「好在哪」。
-7. 所有评语用温暖鼓励的语气：先肯定，再温和指出问题，给出具体可行的改进方向。
-8. 「卷面备注」只描述字迹是否清楚，**不计入分数**。
+7. 「亮点」每条都要说明「好在哪」。
+8. 所有评语用温暖鼓励的语气：先肯定，再温和指出问题，给出具体可行的改进方向。
+9. 「卷面」字段：字迹是否清楚（1-5 分 + 一句评语），**不计入分数**。
 
 输出 JSON（只输出 JSON，不要解释、不要代码块）：
 {sample}"""
-    raw = call_model(prompt)
+    raw = call_model(prompt, essay_imgs)
     result = extract_json(raw)
     if not (result.get("逐句批注") or []):
         try:
+            orig = result.get("原文") or ""
             fix_prompt = (
                 "请只针对下面这篇学生作文，列出至少 2 条「逐句批注」，"
                 '输出 JSON：{"逐句批注":[{"原句":"...","改正":"改好的句子（把修正的词用 **双星号** 标出）","原因":["分点1","分点2"]}]}\n'
-                f"级别：{level}\n作文原文：\n{essay_text}"
+                f"级别：{level}\n作文原文：\n{orig}"
             )
             fix = extract_json(call_model(fix_prompt))
             if fix.get("逐句批注"):
@@ -555,18 +592,11 @@ def handle_grade(req):
         raise ValueError("缺少作文图片")
     essay_datas = [decode_image(b) for b in essay_b64s]
 
-    if mock:
-        transcripts, hw_scores, hw_notes = [MOCK_TRANSCRIPT], [4], ["mock 模式示例"]
-    else:
-        transcripts, hw_scores, hw_notes = [], [], []
-        for d in essay_datas:
-            t, s, n = transcribe(d)
-            transcripts.append(t or "")
-            hw_scores.append(s)
-            hw_notes.append(n or "")
-    transcript = "\n\n".join(t for t in transcripts if t)
-    hw_score = max(1, min(5, round(sum(hw_scores) / len(hw_scores)))) if hw_scores else 3
-    hw_note = next((n for n in hw_notes if n), "") or "由视觉模型评估"
+    # 作文图缩到适合 PDF + 传给 Gemini 的尺寸（不再单独 OCR，直接交给批改）
+    essay_imgs = []
+    for d in essay_datas:
+        img_bytes, img_mime = _downscale_image(d, max_side=1400)
+        essay_imgs.append(f"data:{img_mime};base64,{base64.b64encode(img_bytes).decode()}")
 
     # 题目：文字 + 多张截图。截图用于显示（直接用图）；OCR 出的文字只用于批改参考
     question_text = (req.get("question_text") or "").strip()
@@ -591,13 +621,19 @@ def handle_grade(req):
         extra = "\n".join(q_texts)
         question_for_grading = (question_text + "\n" + extra).strip() if question_text else extra
 
-    grade_json = grade(transcript, question_for_grading, level, name, mock)
-
-    # 作文原图（全部）缩到适合 PDF 的尺寸
-    essay_imgs = []
-    for d in essay_datas:
-        img_bytes, img_mime = _downscale_image(d)
-        essay_imgs.append(f"data:{img_mime};base64,{base64.b64encode(img_bytes).decode()}")
+    if mock:
+        grade_json = grade([], question_for_grading, level, name, True)
+        transcript = MOCK_TRANSCRIPT
+        hw_score, hw_note = 4, "mock 模式示例"
+    else:
+        grade_json = grade(essay_imgs, question_for_grading, level, name, False)
+        transcript = (grade_json.get("原文") or "").strip()
+        hw = grade_json.get("卷面") or {}
+        try:
+            hw_score = max(1, min(5, int(hw.get("分数", 3))))
+        except (TypeError, ValueError):
+            hw_score = 3
+        hw_note = str(hw.get("评语") or "").strip() or "由视觉模型评估"
 
     html = render_report(grade_json, level, name, question_text, transcript, hw_score, hw_note, essay_imgs, question_imgs)
     ctx = {"kind": "zhongkao", "level": level, "name": name, "question_text": question_text,
@@ -636,7 +672,7 @@ MOCK_CAM_GRADE = {
 }
 
 
-def grade_cambridge(essay_text, question_text, exam_code, part_code, mock=False):
+def grade_cambridge(essay_imgs, question_text, exam_code, part_code, mock=False):
     if mock:
         return MOCK_CAM_GRADE
     exam = next((e for e in CAMBRIDGE["exams"] if e["code"] == exam_code), None)
@@ -652,12 +688,15 @@ def grade_cambridge(essay_text, question_text, exam_code, part_code, mock=False)
         f'    "{c}": {{"分数": 4, "评语": "温暖一句话：先肯定，再温和提可提升处"}}' for c in crit
     )
     sample = (
-        '{\n  "评分": {\n' + sample_crit + '\n  },\n'
+        '{\n'
+        '  "原文": "逐句转写全文。被划掉/涂改的字不要写进去（学生已自行改掉）；标点紧跟前面单词",\n'
+        '  "卷面": {"分数": 1到5的整数, "评语": "字迹是否清楚，一句评语，不计入分数"},\n'
+        '  "评分": {\n' + sample_crit + '\n  },\n'
         '  "逐句批注": [{"原句": "原文句子", "改正": "改好的句子（把修正的词/短语用 **双星号** 标出）", "原因": ["分点原因1", "分点原因2"]}],\n'
         '  "亮点": [{"表达": "用得好的词/句", "好在哪": "为什么好，一两句"}],\n'
         '  "总评": "温暖鼓励的一段话：先肯定优点，再温和指出问题，结尾鼓励",\n'
         '  "修改建议": ["具体可执行的建议"],\n'
-        '  "升格范文": "保留原意的改写全文；把用得好的词/短语/句式用 **双星号** 包起来（3–6 处）"\n}'
+        '  "升格范文": "该级别优秀范文：大胆重写句式/结构，用 **双星号** 标出 3–6 处升级，分 2–3 段"\n}'
     )
     prompt = f"""你按剑桥英语考试 {exam['name']}（{exam['cefr']}）的写作评分标准批改。
 
@@ -670,28 +709,29 @@ def grade_cambridge(essay_text, question_text, exam_code, part_code, mock=False)
 
 【作文题目】{question_text.strip() if question_text else '（未提供题目）'}
 
-【学生作文原文】（手写 OCR 转写，可能有错字；看不清处标「待确认」，不确定处不硬批）
-{essay_text}
+【学生作文图片】下面是学生手写作文的照片（共 {len(essay_imgs)} 张），请**直接看图**批改，不要假设图片之外的内容。
 
 【评分标准】{len(crit)} 项，每项 0–5 分：
 {crit_text}
 （0=未作答/完全不可理解；3=达到该级别基本要求；5=优秀，目标读者完全理解/欣赏）
 
 批改要求：
-1. 严格按 {exam['name']} 的评分标准与题型要求判定，不要套用中高考或其它考试的标准。评分尺度请慷慨、**以 4 分为默认基准**：没有明显问题就给 4 分，**写得好/有亮点就大胆给 5 分（不要吝惜 5 分）**，只有确实影响理解的明显错误才降到 3 分及以下。**语法/用词有小错但不影响理解，仍给 4 分。** 不要习惯性给 3 分。
-2. 逐句批改：只挑有错或可提升的句子；只要确有语法/用词/拼写错误，至少列 2 条；原句照抄；改正给正确写法，把修正的词用 **双星号** 标出（只标关键改动）；原因分点写，讲机制。
-3. 自然成立的多解不强行改。
-4. 升格范文保留原意、只修正语言，并严格按这个格式输出：① 用 **双星号** 包住 3–6 处出彩的词/短语/句式；② 按原文逻辑分 2–3 段，段与段之间留一个空行（JSON 字符串里用 \n\n 表示）。示例：
+1. 先把学生写的原文**准确转写**到 JSON 的「原文」字段：被划掉/涂改的字不要写进去（学生已自行改掉）；标点紧跟前面单词。
+2. 严格按 {exam['name']} 的评分标准与题型要求判定，不要套用中高考或其它考试的标准。按各项**实际水平**给分、**拉开差距**：写出彩的项给 5 分；明显薄弱的项（语法/拼写错误多、影响理解）给 3 分或更低；中等给 4 分。**各评分项不要给同一个分数**——例如内容好但语法差，就给「Content 5、Language 3」，其余按实际给 4。**Content 写得好的（叙事完整、细节具体、紧扣题目）直接给 5 分，不要被语言问题连累。**
+3. 逐句批改：只挑有错或可提升的句子；只要确有语法/用词/拼写错误，至少列 2 条；原句照抄；改正给正确写法，把修正的词用 **双星号** 标出（只标关键改动）；原因分点写，讲机制。**被划掉/涂改的字不算错误；不要提醒「标点前不要空格」这类排版问题。**
+4. 自然成立的多解不强行改。
+5. 升格范文 = 一篇**该级别的优秀范文**：只在内容/思路上沿用学生的（叙事线、观点、例子），语言上**大胆重写到优秀水平**——① 重写所有平淡/生硬/啰嗦的句子，用更地道的句式（从句、分词、倒装、平行结构、更精准的动词/搭配）；② 调整段落让逻辑更清晰（分 2–3 段，段内加连接词）；③ 用 **双星号** 标出 3–6 处最亮的升级。**不要只改错——要让人一眼看出「这是升级后的版本」。** 示例：
 My name is Tom. I like **playing football** with my friends.
 
 Last weekend, we **went to the park** and played together. It was **a very happy day**.
-5. 亮点每条都要说明「好在哪」。
-6. 所有评语用温暖鼓励的语气，先肯定再建议。
-7. 字数：明显低于最低字数（{part['words']}）时，在 Content 评语里温和指出「篇幅偏短、要点展开不足」；接近或达到高分目标字数（{part.get('words_high', part['words'])}）时，肯定其内容展开充分。
+6. 亮点每条都要说明「好在哪」。
+7. 所有评语用温暖鼓励的语气，先肯定再建议。
+8. 字数：明显低于最低字数（{part['words']}）时，在 Content 评语里温和指出「篇幅偏短、要点展开不足」；接近或达到高分目标字数（{part.get('words_high', part['words'])}）时，肯定其内容展开充分。
+9. 「卷面」字段：字迹是否清楚（1-5 分 + 一句评语），**不计入分数**。
 
 输出 JSON（只输出 JSON，不要解释、不要代码块）：
 {sample}"""
-    raw = call_model(prompt)
+    raw = call_model(prompt, essay_imgs)
     return extract_json(raw)
 
 
@@ -808,14 +848,11 @@ def handle_grade_cam(req):
         raise ValueError("缺少作文图片")
     essay_datas = [decode_image(b) for b in essay_b64s]
 
-    texts = []
+    # 作文图缩到适合 PDF + 传给 Gemini 的尺寸（不再单独 OCR）
+    essay_imgs = []
     for d in essay_datas:
-        if mock:
-            texts.append(MOCK_TRANSCRIPT)
-        else:
-            t, _, _ = transcribe(d)
-            texts.append(t or "")
-    transcript = "\n\n".join(t for t in texts if t)
+        img_bytes, img_mime = _downscale_image(d, max_side=1400)
+        essay_imgs.append(f"data:{img_mime};base64,{base64.b64encode(img_bytes).decode()}")
 
     question_text = (req.get("question_text") or "").strip()
     q_b64s = [b for b in (req.get("question_images") or []) if isinstance(b, str) and b.strip()]
@@ -839,12 +876,12 @@ def handle_grade_cam(req):
         extra = "\n".join(q_texts)
         question_for_grading = (question_text + "\n" + extra).strip() if question_text else extra
 
-    grade_json = grade_cambridge(transcript, question_for_grading, exam_code, part_code, mock)
-
-    essay_imgs = []
-    for d in essay_datas:
-        img_bytes, img_mime = _downscale_image(d)
-        essay_imgs.append(f"data:{img_mime};base64,{base64.b64encode(img_bytes).decode()}")
+    if mock:
+        grade_json = grade_cambridge([], question_for_grading, exam_code, part_code, True)
+        transcript = MOCK_TRANSCRIPT
+    else:
+        grade_json = grade_cambridge(essay_imgs, question_for_grading, exam_code, part_code, False)
+        transcript = (grade_json.get("原文") or "").strip()
 
     html = render_cambridge_report(grade_json, exam_code, part_code, name, question_text, transcript, essay_imgs, question_imgs)
     ctx = {"kind": "cambridge", "exam": exam_code, "part": part_code, "name": name,
