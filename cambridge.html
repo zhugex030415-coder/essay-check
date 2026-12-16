@@ -163,7 +163,7 @@ function renderQ(){
   qPreview.style.display = qImages.length ? 'flex' : 'none';
 }
 function addQFiles(files){
-  for(const f of files){ if(!f.type||!f.type.startsWith('image/')) continue; const r=new FileReader(); r.onload=()=>compressImage(r.result,1600,(c)=>{qImages.push(c);renderQ();}); r.readAsDataURL(f); }
+  for(const f of files){ if(!f.type||!f.type.startsWith('image/')) continue; const r=new FileReader(); r.onload=()=>compressImage(r.result,1200,(c)=>{qImages.push(c);renderQ();}); r.readAsDataURL(f); }
 }
 qText.addEventListener('paste',(e)=>{
   const items=(e.clipboardData&&e.clipboardData.items)||[]; const fs=[];
@@ -228,7 +228,7 @@ function makeRow(){
     if(row.images.length && !row.running) setStatus(row,'待提交');
   }
   function addFiles(files){
-    for(const f of files){ if(!f.type||!f.type.startsWith('image/')) continue; const r=new FileReader(); r.onload=()=>compressImage(r.result,1600,(c)=>{row.images.push(c);render();}); r.readAsDataURL(f); }
+    for(const f of files){ if(!f.type||!f.type.startsWith('image/')) continue; const r=new FileReader(); r.onload=()=>compressImage(r.result,1200,(c)=>{row.images.push(c);render();}); r.readAsDataURL(f); }
   }
   drop.addEventListener('click',(e)=>{
     if(e.target===pick) return;
@@ -357,7 +357,7 @@ document.getElementById('runAll').addEventListener('click',async()=>{
   const qtext=qText.value.trim(); const qimgs=qImages.slice();
   const btn=document.getElementById('runAll'); btn.disabled=true;
   const label=btn.textContent; btn.textContent='批改中…';
-  const total=todo.length; let next=0, done=0; const CONCURRENCY=2;
+  const total=todo.length; let next=0, done=0; const CONCURRENCY=1;
   async function worker(){ while(true){ const i=next++; if(i>=total) return; await processRow(todo[i],exam,part,qtext,qimgs); done++; overall.textContent=`完成 ${done} / ${total}`; } }
   const ws=[]; for(let i=0;i<Math.min(CONCURRENCY,total);i++) ws.push(worker());
   await Promise.all(ws);

@@ -13,6 +13,7 @@ HTTP 用标准库；模型调用用 urllib；OCR 走子进程（.venvs/paddleocr
 
 import argparse
 import base64
+import gc
 import io
 import json
 import os
@@ -67,11 +68,35 @@ ACCESS_CODE = os.environ.get("ACCESS_CODE", "").strip()
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 
+# 任务保留时长（秒）：生成的 PDF + 图片上下文都留在内存里，过久不收会越积越多
+JOB_TTL_SECONDS = max(60, int(os.environ.get("JOB_TTL_SECONDS", "600") or 600))
+# 内存里最多保留多少个任务结果，超出时淘汰最旧的
+MAX_JOBS = max(5, int(os.environ.get("MAX_JOBS", "30") or 30))
+
+# 重任务并发闸：Render 免费实例只有 512MB，批改 + WeasyPrint 出 PDF 都很吃内存。
+# 多人同时批改会把内存打爆触发 OOM 自动重启，所以默认一次只跑一个。
+MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "1") or 1))
+JOB_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+
+# 单次请求体上限，防止超大图片上传把内存打爆
+MAX_BODY_BYTES = max(1, int(os.environ.get("MAX_BODY_MB", "20") or 20)) * 1024 * 1024
+
 
 def _prune_jobs():
     now = time.time()
-    for k in [k for k, v in JOBS.items() if now - v.get("ts", 0) > 900]:
+    for k in [k for k, v in JOBS.items() if now - v.get("ts", 0) > JOB_TTL_SECONDS]:
         JOBS.pop(k, None)
+    while len(JOBS) > MAX_JOBS:
+        oldest = min(JOBS, key=lambda k: JOBS[k].get("ts", 0))
+        JOBS.pop(oldest, None)
+
+
+def _job_janitor():
+    """定时清理过期任务，避免没有新请求时旧 PDF/图片一直占着内存。"""
+    while True:
+        time.sleep(60)
+        with JOBS_LOCK:
+            _prune_jobs()
 
 RUBRIC = json.loads((ROOT / "rubric.json").read_text(encoding="utf-8"))
 TEMPLATE = (ROOT / "report_template.html").read_text(encoding="utf-8")
@@ -584,38 +609,41 @@ def handle_grade(req):
     mock = bool(req.get("mock")) or SERVER_MOCK
 
     # 作文图：支持多张（essay_images 列表）或单张（essay_image），向后兼容
-    essay_b64s = [b for b in (req.get("essay_images") or []) if isinstance(b, str) and b.strip()]
+    # 取完立即从 req 移除原始 base64，避免批改/出 PDF 期间还占着一份大图
+    essay_b64s = [b for b in (req.pop("essay_images", None) or []) if isinstance(b, str) and b.strip()]
     if not essay_b64s:
-        single = (req.get("essay_image") or "").strip()
+        single = (req.pop("essay_image", None) or "").strip()
         essay_b64s = [single] if single else []
     if not essay_b64s:
         raise ValueError("缺少作文图片")
-    essay_datas = [decode_image(b) for b in essay_b64s]
 
     # 作文图缩到适合 PDF + 传给 Gemini 的尺寸（不再单独 OCR，直接交给批改）
     essay_imgs = []
-    for d in essay_datas:
-        img_bytes, img_mime = _downscale_image(d, max_side=1400)
+    while essay_b64s:
+        d = decode_image(essay_b64s.pop(0))
+        img_bytes, img_mime = _downscale_image(d, max_side=1000)
         essay_imgs.append(f"data:{img_mime};base64,{base64.b64encode(img_bytes).decode()}")
+        del d
 
     # 题目：文字 + 多张截图。截图用于显示（直接用图）；OCR 出的文字只用于批改参考
     question_text = (req.get("question_text") or "").strip()
-    q_b64s = [b for b in (req.get("question_images") or []) if isinstance(b, str) and b.strip()]
+    q_b64s = [b for b in (req.pop("question_images", None) or []) if isinstance(b, str) and b.strip()]
     if not q_b64s:
-        single_q = (req.get("question_image") or "").strip()
+        single_q = (req.pop("question_image", None) or "").strip()
         q_b64s = [single_q] if single_q else []
     if not question_text and not q_b64s:
         raise ValueError("请填写作文题目（文字或截图），否则无法判断内容是否偏题")
     question_imgs = []
     q_texts = []
-    for b in q_b64s:
-        q_data = decode_image(b)
+    while q_b64s:
+        q_data = decode_image(q_b64s.pop(0))
         if not mock:
             qt, _, _ = transcribe(q_data)
             if qt:
                 q_texts.append(qt)
         q_bytes, q_mime = _downscale_image(q_data)
         question_imgs.append(f"data:{q_mime};base64,{base64.b64encode(q_bytes).decode()}")
+        del q_data
     question_for_grading = question_text
     if q_texts:
         extra = "\n".join(q_texts)
@@ -840,37 +868,40 @@ def handle_grade_cam(req):
 
     mock = bool(req.get("mock")) or SERVER_MOCK
 
-    essay_b64s = [b for b in (req.get("essay_images") or []) if isinstance(b, str) and b.strip()]
+    # 取完立即从 req 移除原始 base64，避免批改/出 PDF 期间还占着一份大图
+    essay_b64s = [b for b in (req.pop("essay_images", None) or []) if isinstance(b, str) and b.strip()]
     if not essay_b64s:
-        single = (req.get("essay_image") or "").strip()
+        single = (req.pop("essay_image", None) or "").strip()
         essay_b64s = [single] if single else []
     if not essay_b64s:
         raise ValueError("缺少作文图片")
-    essay_datas = [decode_image(b) for b in essay_b64s]
 
     # 作文图缩到适合 PDF + 传给 Gemini 的尺寸（不再单独 OCR）
     essay_imgs = []
-    for d in essay_datas:
-        img_bytes, img_mime = _downscale_image(d, max_side=1400)
+    while essay_b64s:
+        d = decode_image(essay_b64s.pop(0))
+        img_bytes, img_mime = _downscale_image(d, max_side=1000)
         essay_imgs.append(f"data:{img_mime};base64,{base64.b64encode(img_bytes).decode()}")
+        del d
 
     question_text = (req.get("question_text") or "").strip()
-    q_b64s = [b for b in (req.get("question_images") or []) if isinstance(b, str) and b.strip()]
+    q_b64s = [b for b in (req.pop("question_images", None) or []) if isinstance(b, str) and b.strip()]
     if not q_b64s:
-        single_q = (req.get("question_image") or "").strip()
+        single_q = (req.pop("question_image", None) or "").strip()
         q_b64s = [single_q] if single_q else []
     if not question_text and not q_b64s:
         raise ValueError("请填写作文题目（文字或截图），否则无法判断内容是否偏题")
     question_imgs = []
     q_texts = []
-    for b in q_b64s:
-        q_data = decode_image(b)
+    while q_b64s:
+        q_data = decode_image(q_b64s.pop(0))
         if not mock:
             qt, _, _ = transcribe(q_data)
             if qt:
                 q_texts.append(qt)
         q_bytes, q_mime = _downscale_image(q_data)
         question_imgs.append(f"data:{q_mime};base64,{base64.b64encode(q_bytes).decode()}")
+        del q_data
     question_for_grading = question_text
     if q_texts:
         extra = "\n".join(q_texts)
@@ -946,7 +977,9 @@ class Handler(BaseHTTPRequestHandler):
                 for kv in self.path.split("?", 1)[1].split("&"):
                     if kv.startswith("job_id="):
                         jid = kv.split("=", 1)[1]
-            job = JOBS.get(jid)
+            with JOBS_LOCK:
+                _prune_jobs()
+                job = JOBS.get(jid)
             if not job:
                 self._send(404, {"error": "任务不存在或已过期"})
                 return
@@ -969,7 +1002,9 @@ class Handler(BaseHTTPRequestHandler):
                 for kv in self.path.split("?", 1)[1].split("&"):
                     if kv.startswith("job_id="):
                         jid = kv.split("=", 1)[1]
-            job = JOBS.get(jid)
+            with JOBS_LOCK:
+                _prune_jobs()
+                job = JOBS.get(jid)
             if not job or job.get("status") != "done":
                 self._send(404, {"error": "任务不存在或已过期"})
                 return
@@ -1030,7 +1065,18 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth():
             self._send(401, {"error": "需要访问码"})
             return
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            self._send(400, {"error": "无效的请求长度"})
+            return
+        if n <= 0:
+            self._send(400, {"error": "请求体为空"})
+            return
+        if n > MAX_BODY_BYTES:
+            self.close_connection = True
+            self._send(413, {"error": "上传内容过大（上限 %d MB），请压缩图片后重试" % (MAX_BODY_BYTES // (1024 * 1024))})
+            return
         try:
             req = json.loads(self.rfile.read(n).decode("utf-8"))
         except Exception as e:
@@ -1040,7 +1086,11 @@ class Handler(BaseHTTPRequestHandler):
             step = "all"
             if "step=" in self.path:
                 step = self.path.split("step=", 1)[1].split("&")[0]
-            self._send(200, self._diag(req, step))
+            with JOB_SLOTS:
+                try:
+                    self._send(200, self._diag(req, step))
+                finally:
+                    gc.collect()
             return
         if path == "/api/grade":
             # 同步校验：姓名、级别必填
@@ -1059,13 +1109,16 @@ class Handler(BaseHTTPRequestHandler):
                 JOBS[job_id] = {"status": "processing", "ts": time.time()}
 
             def _run():
-                try:
-                    pdf, gj, ctx = handle_grade(req)
-                    with JOBS_LOCK:
-                        JOBS[job_id] = {"status": "done", "pdf": pdf, "grade_json": gj, "ctx": ctx, "ts": time.time()}
-                except Exception as e:
-                    with JOBS_LOCK:
-                        JOBS[job_id] = {"status": "error", "error": f"{type(e).__name__}: {e}", "ts": time.time()}
+                with JOB_SLOTS:
+                    try:
+                        pdf, gj, ctx = handle_grade(req)
+                        with JOBS_LOCK:
+                            JOBS[job_id] = {"status": "done", "pdf": pdf, "grade_json": gj, "ctx": ctx, "ts": time.time()}
+                    except Exception as e:
+                        with JOBS_LOCK:
+                            JOBS[job_id] = {"status": "error", "error": f"{type(e).__name__}: {e}", "ts": time.time()}
+                    finally:
+                        gc.collect()
 
             threading.Thread(target=_run, daemon=True).start()
             self._send(202, {"job_id": job_id, "status": "processing"})
@@ -1094,13 +1147,16 @@ class Handler(BaseHTTPRequestHandler):
                 JOBS[job_id] = {"status": "processing", "ts": time.time()}
 
             def _run_cam():
-                try:
-                    pdf, gj, ctx = handle_grade_cam(req)
-                    with JOBS_LOCK:
-                        JOBS[job_id] = {"status": "done", "pdf": pdf, "grade_json": gj, "ctx": ctx, "ts": time.time()}
-                except Exception as e:
-                    with JOBS_LOCK:
-                        JOBS[job_id] = {"status": "error", "error": f"{type(e).__name__}: {e}", "ts": time.time()}
+                with JOB_SLOTS:
+                    try:
+                        pdf, gj, ctx = handle_grade_cam(req)
+                        with JOBS_LOCK:
+                            JOBS[job_id] = {"status": "done", "pdf": pdf, "grade_json": gj, "ctx": ctx, "ts": time.time()}
+                    except Exception as e:
+                        with JOBS_LOCK:
+                            JOBS[job_id] = {"status": "error", "error": f"{type(e).__name__}: {e}", "ts": time.time()}
+                    finally:
+                        gc.collect()
 
             threading.Thread(target=_run_cam, daemon=True).start()
             self._send(202, {"job_id": job_id, "status": "processing"})
@@ -1112,15 +1168,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             jid = (req.get("job_id") or "").strip()
             gj = req.get("grade_json")
-            job = JOBS.get(jid)
+            with JOBS_LOCK:
+                _prune_jobs()
+                job = JOBS.get(jid)
             if not job or job.get("status") != "done" or not job.get("ctx"):
                 self._send(404, {"error": "任务不存在或已过期"})
                 return
             try:
-                pdf = rerender_pdf(job["ctx"], gj if isinstance(gj, dict) else job.get("grade_json"))
+                with JOB_SLOTS:
+                    pdf = rerender_pdf(job["ctx"], gj if isinstance(gj, dict) else job.get("grade_json"))
             except Exception as e:
                 self._send(500, {"error": f"{type(e).__name__}: {e}"})
                 return
+            finally:
+                gc.collect()
             self._send(200, pdf, "application/pdf")
             return
 
@@ -1139,4 +1200,5 @@ if __name__ == "__main__":
     print(f"模型 {API_MODEL} ｜ {'MOCK 模式' if a.mock else '真实调用'} ｜ OCR 后端 {OCR_PROVIDER}")
     print(f"API key {'已配置' if API_KEY else '未配置（填 config.json 的 key 或设 DEEPSEEK_KEY）'}")
     print("Ctrl+C 停止")
+    threading.Thread(target=_job_janitor, daemon=True).start()
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()

@@ -435,7 +435,7 @@ function addQFiles(files) {
   for (const f of files) {
     if (!f.type || !f.type.startsWith('image/')) continue;
     const r = new FileReader();
-    r.onload = () => compressImage(r.result, 1600, (c) => { questionImgs.push(c); renderQ(); });
+    r.onload = () => compressImage(r.result, 1200, (c) => { questionImgs.push(c); renderQ(); });
     r.readAsDataURL(f);
   }
 }
@@ -504,7 +504,7 @@ function makeRow() {
     for (const f of files) {
       if (!f.type || !f.type.startsWith('image/')) continue;
       const r = new FileReader();
-      r.onload = () => compressImage(r.result, 1600, (c) => { row.images.push(c); render(); });
+      r.onload = () => compressImage(r.result, 1200, (c) => { row.images.push(c); render(); });
       r.readAsDataURL(f);
     }
   }
@@ -704,9 +704,9 @@ btn.addEventListener('click', async () => {
   const qtext = qText.value.trim();
   const qimgs = questionImgs.slice();
   setBusy(true);
-  setStatus(`批改中：共 ${todo.length} 篇，同时跑 2 篇，先别关页面。`);
+  setStatus(`批改中：共 ${todo.length} 篇，排队依次处理，先别关页面。`);
   let next = 0, done = 0;
-  const CONCURRENCY = 2;
+  const CONCURRENCY = 1;
   async function worker() {
     while (true) {
       const i = next++;

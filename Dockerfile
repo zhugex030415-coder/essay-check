@@ -11,5 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . ./
 
 ENV PYTHONUNBUFFERED=1
+# 多线程 + 原生库（Pango/Cairo）在 512MB 实例上更容易因 glibc 多 arena 占满内存
+ENV MALLOC_ARENA_MAX=2
 EXPOSE 10000
 CMD ["python", "server.py"]
